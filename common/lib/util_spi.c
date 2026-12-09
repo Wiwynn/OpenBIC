@@ -149,11 +149,15 @@ int do_update(const struct device *flash_device, off_t offset, uint8_t *buf, siz
 	uint8_t *update_ptr = buf, *op_buf = NULL, *read_back_buf = NULL;
 	bool update_it = false;
 
-	if (flash_sz < flash_offset + len) {
+	if (offset < 0 || (uintmax_t)offset > flash_sz || len > flash_sz - flash_offset) {
 		LOG_ERR("Update boundary exceeds flash size. (%u, %u, %u)", flash_sz, flash_offset,
 			(unsigned int)len);
 		ret = -EINVAL;
 		goto end;
+	}
+
+	if (len == 0) {
+		return 0;
 	}
 
 	op_buf = (uint8_t *)malloc(sector_sz);
@@ -183,7 +187,7 @@ int do_update(const struct device *flash_device, off_t offset, uint8_t *buf, siz
 		memcpy((uint8_t *)op_buf + (flash_offset % sector_sz), update_ptr, remain);
 		ret = do_erase_write_verify(flash_device, op_addr, op_buf, read_back_buf,
 					    sector_sz);
-		if (ret != 0)
+		if (ret != 0 || remain == len)
 			goto end;
 
 		op_addr += sector_sz;
