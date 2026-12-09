@@ -865,13 +865,17 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 	update_param.comp_version_str = cur_update_comp_str;
 	update_param.inf = fw_info->inf;
 
+	bool pre_update_done = false;
+
 	/* do pre-update */
 	if (fw_info->pre_update_func) {
 		if (fw_info->pre_update_func(&update_param)) {
 			LOG_ERR("pre-update failed!");
+			cur_aux_state = STATE_AUX_FAILED;
 			goto exit;
 		}
 	}
+	pre_update_done = true;
 
 	/* the request length is max_buf_size at first request */
 	struct pldm_request_firmware_data_req req = { .offset = 0,
@@ -1048,7 +1052,7 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 exit:
 #ifndef PLDM_UPDATE_POST_UPDATE_BEFORE_APPLY_COMPLETE
 	/* do post-update */
-	if (fw_info->pos_update_func) {
+	if (pre_update_done && fw_info->pos_update_func) {
 		if (fw_info->pos_update_func(&update_param)) {
 			LOG_ERR("post-update failed!");
 		}
