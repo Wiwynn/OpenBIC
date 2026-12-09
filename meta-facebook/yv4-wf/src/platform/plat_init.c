@@ -50,9 +50,6 @@ DEVICE_DEFINE(PRE_DEF_PLAT_CONFIG, "PRE_DEF_PLATFOMR", &init_platform_config, NU
 DEVICE_DEFINE(PRE_DEF_PROJ_GPIO, "PRE_DEF_PROJ_GPIO_NAME", &gpio_init, NULL, NULL, NULL,
 	      POST_KERNEL, DEF_PROJ_GPIO_PRIORITY, NULL);
 
-K_WORK_DELAYABLE_DEFINE(cxl1_ready_check, cxl1_ready_handler);
-K_WORK_DELAYABLE_DEFINE(cxl2_ready_check, cxl2_ready_handler);
-
 static K_MUTEX_DEFINE(cxl_dimm_mutex);
 
 void pal_set_sys_status()
