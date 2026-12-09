@@ -115,7 +115,7 @@ cxl_power_good_gpio cxl_power_good_pin[MAX_CXL_ID] = {
 	.pvddq_ab_dimm_pg = PWRGD_PVDDQ_AB_ASIC1,
 	.pvddq_cd_dimm_pg = PWRGD_PVDDQ_CD_ASIC1,
 	.pvtt_ab_dimm_pg = PWRGD_PVTT_AB_ASIC1,
-	.pvtt_cd_dimm_pg = PWRGD_PVTT_AB_ASIC1, },
+	.pvtt_cd_dimm_pg = PWRGD_PVTT_CD_ASIC1, },
 	[1] = { 
 	.p075v_asic_pg = PWRGD_P0V75_ASIC2,
 	.p08v_asic_pg = PWRGD_P0V8_ASIC2,
@@ -127,7 +127,7 @@ cxl_power_good_gpio cxl_power_good_pin[MAX_CXL_ID] = {
 	.pvddq_ab_dimm_pg = PWRGD_PVDDQ_AB_ASIC2,
 	.pvddq_cd_dimm_pg = PWRGD_PVDDQ_CD_ASIC2,
 	.pvtt_ab_dimm_pg = PWRGD_PVTT_AB_ASIC2,
-	.pvtt_cd_dimm_pg = PWRGD_PVTT_AB_ASIC2, },
+	.pvtt_cd_dimm_pg = PWRGD_PVTT_CD_ASIC2, },
 };
 
 add_sel_info cxl_event_work_items[] = {
