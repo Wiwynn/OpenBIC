@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <logging/log.h>
+#include <sys/byteorder.h>
 #include "sensor.h"
 #include "hal_i2c.h"
 #include "pmbus.h"
@@ -106,7 +107,7 @@ struct mp2856_data {
 	uint16_t cfg_id;
 	uint8_t page;
 	uint8_t reg_addr;
-	uint8_t reg_data[4];
+	uint8_t reg_data[sizeof(uint32_t) + 1]; // Room for the block length byte
 	uint8_t reg_len;
 };
 
@@ -463,17 +464,21 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct mp2856_co
 	uint32_t data_store = 0;
 	uint8_t data_idx = 0;
 	dev_cfg->wr_cnt = 0;
-	for (int i = 0; i < img_size; i++) {
+	for (uint32_t i = 0; i < img_size; i++) {
 		/* check valid */
 		if (!img_buff[i]) {
 			LOG_ERR("Get invalid buffer data at index %d", i);
 			goto exit;
 		}
 
-		if ((cur_ele_idx == ATE_CONF_ID) && (i + 2 < img_size)) {
-			if (!strncmp(&img_buff[i], "END", 3)) {
+		if ((cur_ele_idx == ATE_CONF_ID) && (img_size - i >= 3)) {
+			if (!memcmp(&img_buff[i], "END", 3)) {
 				break;
 			}
+		}
+		if (dev_cfg->wr_cnt >= max_line) {
+			LOG_ERR("Line record count is overlimit");
+			goto exit;
 		}
 		if (((img_buff[i] != 0x09) && img_buff[i] != 0x0d) &&
 		    (cur_ele_idx != ATE_WRITE_TYPE)) {
@@ -482,9 +487,19 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct mp2856_co
 			if (val == -1)
 				continue;
 
+			if (cur_ele_idx == ATE_REG_DATA_HEX && data_idx >= 2 * sizeof(data_store)) {
+				LOG_ERR("Register data is too long");
+				goto exit;
+			}
+
 			data_store = (data_store << 4) | val;
 			data_idx++;
 			continue;
+		}
+
+		if (img_buff[i] == 0x0d && cur_ele_idx != ATE_WRITE_TYPE) {
+			LOG_ERR("Incomplete register record");
+			goto exit;
 		}
 
 		switch (cur_ele_idx) {
@@ -507,7 +522,7 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct mp2856_co
 			break;
 
 		case ATE_REG_DATA_HEX:
-			*((uint32_t *)cur_line->reg_data) = data_store;
+			sys_put_le32(data_store, cur_line->reg_data);
 			cur_line->reg_len = data_idx % 2 == 0 ? data_idx / 2 : (data_idx / 2 + 1);
 			break;
 
@@ -515,7 +530,11 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct mp2856_co
 			break;
 
 		case ATE_WRITE_TYPE:
-			if (!strncmp(&img_buff[i], "B", 1)) {
+			if (img_buff[i] == 'B') {
+				if (cur_line->reg_len >= sizeof(cur_line->reg_data)) {
+					LOG_ERR("Block data is too long");
+					goto exit;
+				}
 				memmove(&cur_line->reg_data[1], &cur_line->reg_data[0],
 					cur_line->reg_len);
 				cur_line->reg_data[0] = cur_line->reg_len;
@@ -541,10 +560,6 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct mp2856_co
 			}
 			cur_ele_idx = 0;
 			dev_cfg->wr_cnt++;
-			if (dev_cfg->wr_cnt > max_line) {
-				LOG_ERR("Line record count is overlimit");
-				goto exit;
-			}
 			cur_line++;
 			i++; //skip 'a'
 		}
