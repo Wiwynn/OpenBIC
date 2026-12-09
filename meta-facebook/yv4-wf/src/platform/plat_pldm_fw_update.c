@@ -639,33 +639,33 @@ static bool plat_get_vr_fw_version(void *info_p, uint8_t *buf, uint8_t *len)
 	};
 
 	const uint8_t *vr_name_p = vr_name[vr_type];
-	set_cxl_vr_access(MAX_CXL_ID, false);
+	pause_cxl_vr_access_for_query();
 	// Wait sensor monitoring thread to stop
 	k_msleep(10);
 	switch (vr_type) {
 	case VR_TYPE_INF:
 		if (!xdpe12284c_get_checksum(bus, addr, (uint8_t *)&version)) {
 			LOG_ERR("The VR XDPE12284 version reading failed");
-			return ret;
+			goto restore_vr_access;
 		}
 
 		if (!xdpe12284c_get_remaining_write(bus, addr, &remain)) {
 			LOG_ERR("The VR XDPE12284 remaining reading failed");
-			return ret;
+			goto restore_vr_access;
 		}
 		break;
 	case VR_TYPE_MPS:
 		if (!mp2971_get_checksum(bus, addr, &version)) {
 			LOG_ERR("Read VR checksum failed");
-			return ret;
+			goto restore_vr_access;
 		}
 		break;
 	default:
 		LOG_ERR("Unknown VR device");
-		return ret;
+		goto restore_vr_access;
 	}
 
-	set_cxl_vr_access(MAX_CXL_ID, true);
+	resume_cxl_vr_access_after_query();
 
 	const char *remain_str_p = ", Remaining Write: ";
 	uint8_t *buf_p = buf;
@@ -695,6 +695,10 @@ static bool plat_get_vr_fw_version(void *info_p, uint8_t *buf, uint8_t *len)
 
 	ret = true;
 
+	return ret;
+
+restore_vr_access:
+	resume_cxl_vr_access_after_query();
 	return ret;
 }
 

@@ -118,6 +118,8 @@ bool get_cxl_ready_status(uint8_t cxl_id);
 bool cxl1_ready_access(uint8_t sensor_num);
 bool cxl2_ready_access(uint8_t sensor_num);
 void set_cxl_vr_access(uint8_t cxl_id, bool value);
+void pause_cxl_vr_access_for_query(void);
+void resume_cxl_vr_access_after_query(void);
 void set_cxl1_vr_access_delayed_status();
 void set_cxl2_vr_access_delayed_status();
 bool cxl1_vr_access(uint8_t sensor_num);

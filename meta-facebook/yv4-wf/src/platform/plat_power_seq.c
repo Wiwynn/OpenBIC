@@ -51,7 +51,8 @@ K_MUTEX_DEFINE(switch_ioe_mux_mutex);
 
 static bool is_cxl_power_on[MAX_CXL_ID] = { false, false };
 static bool is_cxl_ready[MAX_CXL_ID] = { false, false };
-static bool is_cxl_vr_accessible[MAX_CXL_ID] = { false, false };
+static atomic_t is_cxl_vr_accessible[MAX_CXL_ID];
+static atomic_t cxl_vr_query_pauses;
 bool is_cxl_power_on_success = false;
 
 static k_tid_t cxl1_tid = NULL;
@@ -1104,12 +1105,22 @@ void set_cxl_vr_access(uint8_t cxl_id, bool value)
 {
 	// Set all vr access if cxl_id == MAX_CXL_ID
 	if (cxl_id == MAX_CXL_ID) {
-		is_cxl_vr_accessible[CXL_ID_1] = value;
-		is_cxl_vr_accessible[CXL_ID_2] = value;
+		atomic_set(&is_cxl_vr_accessible[CXL_ID_1], value);
+		atomic_set(&is_cxl_vr_accessible[CXL_ID_2], value);
 		return;
 	}
-	is_cxl_vr_accessible[cxl_id] = value;
+	atomic_set(&is_cxl_vr_accessible[cxl_id], value);
 	return;
+}
+
+void pause_cxl_vr_access_for_query(void)
+{
+	atomic_inc(&cxl_vr_query_pauses);
+}
+
+void resume_cxl_vr_access_after_query(void)
+{
+	atomic_dec(&cxl_vr_query_pauses);
 }
 
 void set_cxl1_vr_access_delayed_status()
@@ -1124,12 +1135,12 @@ void set_cxl2_vr_access_delayed_status()
 
 bool cxl1_vr_access(uint8_t sensor_num)
 {
-	return is_cxl_vr_accessible[CXL_ID_1];
+	return get_cxl_vr_access_status(CXL_ID_1);
 }
 
 bool cxl2_vr_access(uint8_t sensor_num)
 {
-	return is_cxl_vr_accessible[CXL_ID_2];
+	return get_cxl_vr_access_status(CXL_ID_2);
 }
 
 static uint32_t e1s_pwrgd_time_ms = 0;
@@ -1154,7 +1165,8 @@ void e1s_pwrgd_guard_wait(void)
 
 bool get_cxl_vr_access_status(uint8_t cxl_id)
 {
-	return is_cxl_vr_accessible[cxl_id];
+	return atomic_get(&cxl_vr_query_pauses) == 0 &&
+	       atomic_get(&is_cxl_vr_accessible[cxl_id]);
 }
 
 void set_cxl_ready_status(uint8_t cxl_id, bool value)
