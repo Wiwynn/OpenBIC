@@ -6353,7 +6353,7 @@ PDR_sensor_auxiliary_names plat_pdr_sensor_aux_names_table[] = {
 	}
 };
 
-PDR_entity_auxiliary_names plat_pdr_entity_aux_names_table[] = { {
+static const PDR_entity_auxiliary_names plat_pdr_entity_aux_names = {
 	{
 		.record_handle = 0x00000000,
 		.PDR_header_version = 0x01,
@@ -6367,7 +6367,9 @@ PDR_entity_auxiliary_names plat_pdr_entity_aux_names_table[] = { {
 	.shared_name_count = 0x0,
 	.nameStringCount = 0x1,
 	.nameLanguageTag = "en",
-} };
+};
+
+static char16_t entity_aux_name[] = u"SENTINEL_DOME_SLOT_0";
 
 uint16_t total_disable_sensors_count = 0;
 
@@ -6453,6 +6455,17 @@ uint16_t plat_get_disabled_sensor_count()
 	return total_disable_sensors_count;
 }
 
+static bool is_aux_sensor_disabled(uint16_t sensor_id)
+{
+	for (uint16_t i = 0; i < total_disable_sensors_count; i++) {
+		if (disable_sensors_id_table[i] == sensor_id) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 uint32_t plat_get_pdr_size(uint8_t pdr_type)
 {
 	int total_size = 0, i = 0;
@@ -6465,11 +6478,14 @@ uint32_t plat_get_pdr_size(uint8_t pdr_type)
 		total_size -= total_disable_sensors_count;
 		break;
 	case PLDM_SENSOR_AUXILIARY_NAMES_PDR:
-		total_size = ARRAY_SIZE(plat_pdr_sensor_aux_names_table);
-		total_size -= total_disable_sensors_count;
+		for (i = 0; i < ARRAY_SIZE(plat_pdr_sensor_aux_names_table); i++) {
+			if (!is_aux_sensor_disabled(plat_pdr_sensor_aux_names_table[i].sensor_id)) {
+				total_size++;
+			}
+		}
 		break;
 	case PLDM_ENTITY_AUXILIARY_NAMES_PDR:
-		total_size = ARRAY_SIZE(plat_pdr_entity_aux_names_table);
+		total_size = 1;
 		break;
 	default:
 		break;
@@ -6577,31 +6593,12 @@ void plat_load_numeric_sensor_pdr_table(PDR_numeric_sensor *numeric_sensor_table
 
 void plat_load_aux_sensor_names_pdr_table(PDR_sensor_auxiliary_names *aux_sensor_name_table)
 {
-	int index = 0;
-	int disable_sensor_id = 0;
-	int current_sensor_size = 0;
-	uint32_t total_size = plat_get_pdr_size(PLDM_SENSOR_AUXILIARY_NAMES_PDR);
+	uint32_t current_sensor_size = 0;
 
-	for (index = 0; index < ARRAY_SIZE(plat_pdr_sensor_aux_names_table); ++index) {
-		for (disable_sensor_id = 0; disable_sensor_id < total_disable_sensors_count;
-		     ++disable_sensor_id) {
-			if (plat_pdr_sensor_aux_names_table[index].sensor_id ==
-			    disable_sensors_id_table[disable_sensor_id]) {
-				break;
-			}
-		}
-
-		if (disable_sensor_id >= total_disable_sensors_count) {
-			// AUX sensor name isn't disabled sensor
-			if (current_sensor_size >= total_size) {
-				LOG_ERR("Load aux sensor names exceeded table size, current sensors size: 0x%x, sensor id: 0x%x",
-					current_sensor_size,
-					plat_pdr_sensor_aux_names_table[index].sensor_id);
-				continue;
-			}
-
+	for (size_t i = 0; i < ARRAY_SIZE(plat_pdr_sensor_aux_names_table); i++) {
+		if (!is_aux_sensor_disabled(plat_pdr_sensor_aux_names_table[i].sensor_id)) {
 			memcpy(&aux_sensor_name_table[current_sensor_size],
-			       &plat_pdr_sensor_aux_names_table[index],
+			       &plat_pdr_sensor_aux_names_table[i],
 			       sizeof(PDR_sensor_auxiliary_names));
 			current_sensor_size++;
 		}
@@ -6626,81 +6623,22 @@ size_t plat_get_pldm_sensor_stack_size(int thread_id)
 }
 #endif
 
-uint16_t plat_pdr_entity_aux_names_table_size = 0;
-
-// Custom function to calculate the length of a char16_t string
-size_t char16_strlen(const char16_t *str)
-{
-	const char16_t *s = str;
-	while (*s)
-		++s;
-	return s - str;
-}
-
-// Custom function to copy a char16_t string
-char16_t *char16_strcpy(char16_t *dest, const char16_t *src)
-{
-	char16_t *d = dest;
-	while ((*d++ = *src++))
-		;
-	return dest;
-}
-
-// Custom function to concatenate a char16_t character to a string
-char16_t *char16_strcat_char(char16_t *dest, char16_t ch)
-{
-	size_t len = char16_strlen(dest);
-	dest[len] = ch;
-	dest[len + 1] = u'\0';
-	return dest;
-}
-
 void plat_init_entity_aux_names_pdr_table()
 {
-	// Base name
-	const char16_t base_name[] = u"SENTINEL_DOME_SLOT_";
-
-	// Get slot ID
-	uint8_t slot_id = get_slot_id();
-
-	// Calculate the length of the base name
-	size_t base_len = char16_strlen(base_name);
-
-	// Calculate the required length for the final string (base name + 1 digit + null terminator)
-	size_t total_len = base_len + 2; // +2 for the slot ID digit and null terminator
-
-	// Ensure the final length does not exceed MAX_AUX_SENSOR_NAME_LEN
-	if (total_len > MAX_AUX_SENSOR_NAME_LEN) {
-		total_len = MAX_AUX_SENSOR_NAME_LEN;
-	}
-
-	// Create a buffer for the full name
-	char16_t full_name[MAX_AUX_SENSOR_NAME_LEN] = { 0 };
-
-	// Copy base name to full name, with length limit
-	char16_strcpy(full_name, base_name);
-
-	// Append slot ID as a character, ensuring it fits within the buffer
-	if (base_len + 1 < MAX_AUX_SENSOR_NAME_LEN) {
-		char16_strcat_char(full_name, u'0' + slot_id);
-	}
-
-	// Now copy the full name to the entityName field of your structure
-	char16_strcpy(plat_pdr_entity_aux_names_table[0].entityName, full_name);
-
-	plat_pdr_entity_aux_names_table_size =
-		sizeof(PDR_entity_auxiliary_names) + (total_len * sizeof(char16_t));
+	entity_aux_name[ARRAY_SIZE(entity_aux_name) - 2] = u'0' + get_slot_id();
 }
 
 void plat_load_entity_aux_names_pdr_table(PDR_entity_auxiliary_names *entity_aux_name_table)
 {
-	memcpy(entity_aux_name_table, &plat_pdr_entity_aux_names_table,
-	       plat_pdr_entity_aux_names_table_size);
+	memcpy(entity_aux_name_table, &plat_pdr_entity_aux_names,
+	       sizeof(plat_pdr_entity_aux_names));
+	memcpy((uint8_t *)entity_aux_name_table + sizeof(plat_pdr_entity_aux_names),
+	       entity_aux_name, sizeof(entity_aux_name));
 }
 
 uint16_t plat_get_pdr_entity_aux_names_size()
 {
-	return plat_pdr_entity_aux_names_table_size;
+	return sizeof(plat_pdr_entity_aux_names) + sizeof(entity_aux_name);
 }
 
 void plat_pldm_sensor_change_vr_dev()
