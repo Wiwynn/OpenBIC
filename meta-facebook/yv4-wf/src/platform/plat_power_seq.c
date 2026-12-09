@@ -34,8 +34,6 @@ LOG_MODULE_REGISTER(plat_power_seq);
 K_WORK_DELAYABLE_DEFINE(set_dc_on_5s_work, set_DC_on_delayed_status);
 K_WORK_DELAYABLE_DEFINE(set_cxl1_vr_ready_work, set_cxl1_vr_access_delayed_status);
 K_WORK_DELAYABLE_DEFINE(set_cxl2_vr_ready_work, set_cxl2_vr_access_delayed_status);
-K_WORK_DELAYABLE_DEFINE(cxl1_ready_thread, cxl1_ready_handler);
-K_WORK_DELAYABLE_DEFINE(cxl2_ready_thread, cxl2_ready_handler);
 K_WORK_DELAYABLE_DEFINE(cxl1_hb_monitor_work, cxl1_heartbeat_monitor_handler);
 K_WORK_DELAYABLE_DEFINE(cxl2_hb_monitor_work, cxl2_heartbeat_monitor_handler);
 K_TIMER_DEFINE(enable_asic1_rst_timer, enable_asic1_rst, NULL);
@@ -272,29 +270,58 @@ void execute_power_on_sequence()
 	}
 }
 
-void create_check_cxl_ready_thread()
+static K_SEM_DEFINE(cxl1_ready_stop, 0, 1);
+static K_SEM_DEFINE(cxl2_ready_stop, 0, 1);
+
+static void cxl1_ready_handler(void *p1, void *p2, void *p3);
+static void cxl2_ready_handler(void *p1, void *p2, void *p3);
+
+static void stop_cxl_ready_threads(void)
 {
-	if ((cxl1_tid != NULL) && ((strcmp(k_thread_state_str(cxl1_tid), "dead") != 0) &&
-				   (strcmp(k_thread_state_str(cxl1_tid), "unknown") != 0))) {
-		k_thread_abort(cxl1_tid);
+	if (cxl1_tid != NULL) {
+		k_sem_give(&cxl1_ready_stop);
 	}
+	if (cxl2_tid != NULL) {
+		k_sem_give(&cxl2_ready_stop);
+	}
+
+	if (cxl1_tid != NULL) {
+		k_thread_join(cxl1_tid, K_FOREVER);
+		cxl1_tid = NULL;
+	}
+	if (cxl2_tid != NULL) {
+		k_thread_join(cxl2_tid, K_FOREVER);
+		cxl2_tid = NULL;
+	}
+}
+
+static void start_cxl_ready_threads(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (gpio_get(FM_POWER_EN_R) != POWER_ON || gpio_get(PG_CARD_OK) != POWER_ON) {
+		return;
+	}
+
+	stop_cxl_ready_threads();
+	k_sem_reset(&cxl1_ready_stop);
+	k_sem_reset(&cxl2_ready_stop);
 
 	cxl1_tid = k_thread_create(&cxl1_thread_data, cxl1_stack_area,
 				   K_THREAD_STACK_SIZEOF(cxl1_stack_area), cxl1_ready_handler, NULL,
 				   NULL, NULL, CONFIG_MAIN_THREAD_PRIORITY + 1, 0, K_NO_WAIT);
 	k_thread_name_set(cxl1_tid, "cxl1_ready_thread");
-	k_thread_start(cxl1_tid);
-
-	if ((cxl2_tid != NULL) && ((strcmp(k_thread_state_str(cxl2_tid), "dead") != 0) &&
-				   (strcmp(k_thread_state_str(cxl2_tid), "unknown") != 0))) {
-		k_thread_abort(cxl2_tid);
-	}
 
 	cxl2_tid = k_thread_create(&cxl2_thread_data, cxl2_stack_area,
 				   K_THREAD_STACK_SIZEOF(cxl2_stack_area), cxl2_ready_handler, NULL,
 				   NULL, NULL, CONFIG_MAIN_THREAD_PRIORITY + 1, 0, K_NO_WAIT);
 	k_thread_name_set(cxl2_tid, "cxl2_ready_thread");
-	k_thread_start(cxl2_tid);
+}
+
+static K_WORK_DEFINE(cxl_ready_start_work, start_cxl_ready_threads);
+
+void create_check_cxl_ready_thread()
+{
+	k_work_submit(&cxl_ready_start_work);
 }
 
 int power_on_handler(int cxl_id, int power_stage)
@@ -494,6 +521,8 @@ void execute_power_off_sequence()
 			return;
 		}
 
+		stop_cxl_ready_threads();
+
 		// TODO: check E1S present
 		if (get_board_revision() == BOARD_POC) {
 			gpio_set(POC_EN_P3V3_E1S_0_R, POWER_OFF);
@@ -505,22 +534,14 @@ void execute_power_off_sequence()
 		gpio_set(EN_P12V_E1S_0_R, POWER_OFF);
 		set_P12V_E1S_power_status(PWRGD_P12V_E1S_0_R);
 
-		is_cxl_ready[CXL_ID_1] = false;
-		is_cxl_ready[CXL_ID_2] = false;
-
 		gpio_set(PG_CARD_OK, POWER_OFF);
 		set_DC_status(PG_CARD_OK);
 
+		is_cxl_ready[CXL_ID_1] = false;
+		is_cxl_ready[CXL_ID_2] = false;
+
 		if (k_work_cancel_delayable(&set_dc_on_5s_work) != 0) {
 			LOG_ERR("Cancel set dc off delay work fail");
-		}
-
-		if (k_work_cancel_delayable(&cxl1_ready_thread) != 0) {
-			LOG_ERR("Failed to cancel cxl1_ready_thread");
-		}
-
-		if (k_work_cancel_delayable(&cxl2_ready_thread) != 0) {
-			LOG_ERR("Failed to cancel cxl2_ready_thread");
 		}
 
 		if (k_work_cancel_delayable(&set_cxl1_vr_ready_work) != 0) {
@@ -953,13 +974,19 @@ void cxl2_heartbeat_monitor_handler()
 				  K_SECONDS(MONITOR_INTERVAL_SECONDS));
 }
 
-void cxl1_ready_handler()
+static void cxl1_ready_handler(void *p1, void *p2, void *p3)
 {
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
 	const struct device *heartbeat = NULL;
 	struct sensor_value hb_val;
 	int ret = 0;
 
-	k_msleep(30000);
+	if (k_sem_take(&cxl1_ready_stop, K_SECONDS(30)) == 0) {
+		return;
+	}
 	LOG_INF("Start monitor CXL1 ready");
 
 	heartbeat = device_get_binding(CXL1_HEART_BEAT_LABEL);
@@ -970,22 +997,20 @@ void cxl1_ready_handler()
 
 	for (int times = 0; times < CXL_READY_RETRY_TIMES; times++) {
 		ret = sensor_sample_fetch(heartbeat);
-		if (ret < 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
+		if (ret >= 0) {
+			ret = sensor_channel_get(heartbeat, SENSOR_CHAN_RPM, &hb_val);
+		}
+		if (ret < 0 || hb_val.val1 <= 0) {
+			if (k_sem_take(&cxl1_ready_stop, K_SECONDS(CXL_READY_INTERVAL_SECONDS)) ==
+			    0) {
+				return;
+			}
 			continue;
 		}
 
-		ret = sensor_channel_get(heartbeat, SENSOR_CHAN_RPM, &hb_val);
-		if (ret < 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
-			continue;
+		if (k_sem_take(&cxl1_ready_stop, K_NO_WAIT) == 0) {
+			return;
 		}
-
-		if (hb_val.val1 <= 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
-			continue;
-		}
-
 		is_cxl_ready[CXL_ID_1] = true;
 		LOG_INF("CXL1 is ready");
 		/* Switch muxs to BIC*/
@@ -993,6 +1018,9 @@ void cxl1_ready_handler()
 		k_work_schedule(&set_cxl1_vr_ready_work, K_SECONDS(VR_READY_DELAY_SEC));
 
 		goto exit;
+	}
+	if (k_sem_take(&cxl1_ready_stop, K_NO_WAIT) == 0) {
+		return;
 	}
 	LOG_ERR("CXL1 is not ready, check %s timeout, ret: %d", CXL1_HEART_BEAT_LABEL, ret);
 	switch_mux_to_bic(IOE_SWITCH_CXL1_VR_TO_BIC);
@@ -1009,13 +1037,19 @@ exit:
 	return;
 }
 
-void cxl2_ready_handler()
+static void cxl2_ready_handler(void *p1, void *p2, void *p3)
 {
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
 	const struct device *heartbeat = NULL;
 	struct sensor_value hb_val;
 	int ret = 0;
 
-	k_msleep(30000);
+	if (k_sem_take(&cxl2_ready_stop, K_SECONDS(30)) == 0) {
+		return;
+	}
 	LOG_INF("Start monitor CXL2 ready");
 
 	heartbeat = device_get_binding(CXL2_HEART_BEAT_LABEL);
@@ -1026,22 +1060,20 @@ void cxl2_ready_handler()
 
 	for (int times = 0; times < CXL_READY_RETRY_TIMES; times++) {
 		ret = sensor_sample_fetch(heartbeat);
-		if (ret < 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
+		if (ret >= 0) {
+			ret = sensor_channel_get(heartbeat, SENSOR_CHAN_RPM, &hb_val);
+		}
+		if (ret < 0 || hb_val.val1 <= 0) {
+			if (k_sem_take(&cxl2_ready_stop, K_SECONDS(CXL_READY_INTERVAL_SECONDS)) ==
+			    0) {
+				return;
+			}
 			continue;
 		}
 
-		ret = sensor_channel_get(heartbeat, SENSOR_CHAN_RPM, &hb_val);
-		if (ret < 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
-			continue;
+		if (k_sem_take(&cxl2_ready_stop, K_NO_WAIT) == 0) {
+			return;
 		}
-
-		if (hb_val.val1 <= 0) {
-			k_sleep(K_SECONDS(CXL_READY_INTERVAL_SECONDS));
-			continue;
-		}
-
 		is_cxl_ready[CXL_ID_2] = true;
 		LOG_INF("CXL2 is ready");
 		/* Switch muxs to BIC*/
@@ -1049,6 +1081,9 @@ void cxl2_ready_handler()
 		k_work_schedule(&set_cxl2_vr_ready_work, K_SECONDS(VR_READY_DELAY_SEC));
 
 		goto exit;
+	}
+	if (k_sem_take(&cxl2_ready_stop, K_NO_WAIT) == 0) {
+		return;
 	}
 	LOG_ERR("CXL2 is not ready, check %s timeout, ret: %d", CXL2_HEART_BEAT_LABEL, ret);
 	switch_mux_to_bic(IOE_SWITCH_CXL2_VR_TO_BIC);
