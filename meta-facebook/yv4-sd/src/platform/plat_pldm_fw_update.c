@@ -39,6 +39,9 @@
 #include "tps53689.h"
 #include "plat_pldm_monitor.h"
 
+#define BIOS_POWER_OFF_POLL_MSEC 250
+#define BIOS_POWER_OFF_WAIT_POLLS 60
+
 LOG_MODULE_REGISTER(plat_fwupdate);
 
 static uint8_t plat_pldm_pre_vr_update(void *fw_update_param);
@@ -686,7 +689,18 @@ static bool plat_get_vr_fw_version(void *info_p, uint8_t *buf, uint8_t *len)
 
 static uint8_t plat_pldm_pre_bios_update(void *fw_update_param)
 {
+	/* The power-off button sequence runs asynchronously, so wait for DC
+	 * status to drop before switching the BIOS SPI mux to the BIC.
+	 */
 	host_power_off();
+
+	for (int i = 0; (get_DC_status() == true) && (i < BIOS_POWER_OFF_WAIT_POLLS); i++) {
+		k_msleep(BIOS_POWER_OFF_POLL_MSEC);
+	}
+	if (get_DC_status() == true) {
+		LOG_ERR("Host power did not turn off; abort BIOS update without switching SPI mux");
+		return -1;
+	}
 
 	int pos = pal_get_bios_flash_position();
 	if (pos == -1) {
