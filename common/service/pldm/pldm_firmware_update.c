@@ -129,7 +129,8 @@ int get_device_single_descriptor_length(struct pldm_descriptor_string data)
 		return (sizeof(struct pldm_descriptor_tlv) - 1 + strlen(data.descriptor_data));
 	} else {
 		return (sizeof(struct pldm_vendor_defined_descriptor_tlv) - 1 +
-			strlen(data.title_string) + strlen(data.descriptor_data));
+			(data.title_string ? strlen(data.title_string) : 0) +
+			strlen(data.descriptor_data));
 	}
 }
 
@@ -1076,7 +1077,8 @@ static uint8_t request_update(void *mctp_inst, uint8_t *buf, uint16_t len, uint8
 
 	*resp_len = 1;
 
-	if (len != (sizeof(struct pldm_request_update_req) + req_p->comp_image_set_ver_str_len)) {
+	if (len < sizeof(*req_p) ||
+	    len != (sizeof(struct pldm_request_update_req) + req_p->comp_image_set_ver_str_len)) {
 		resp_p->completion_code = PLDM_ERROR_INVALID_LENGTH;
 		goto exit;
 	}
@@ -1145,7 +1147,8 @@ static uint8_t pass_component_table(void *mctp_inst, uint8_t *buf, uint16_t len,
 
 	*resp_len = 1;
 
-	if (len != (sizeof(struct pldm_pass_component_table_req) + req_p->comp_ver_str_len)) {
+	if (len < sizeof(*req_p) ||
+	    len != (sizeof(struct pldm_pass_component_table_req) + req_p->comp_ver_str_len)) {
 		resp_p->completion_code = PLDM_ERROR_INVALID_LENGTH;
 		goto exit;
 	}
@@ -1240,8 +1243,13 @@ static uint8_t update_component(void *mctp_inst, uint8_t *buf, uint16_t len, uin
 
 	*resp_len = 1;
 
-	if (len != (sizeof(struct pldm_update_component_req) + req_p->comp_ver_str_len)) {
+	if (len < sizeof(*req_p) || len != sizeof(*req_p) + req_p->comp_ver_str_len) {
 		resp_p->completion_code = PLDM_ERROR_INVALID_LENGTH;
+		goto exit;
+	}
+
+	if (req_p->comp_ver_str_len >= sizeof(cur_update_comp_str)) {
+		resp_p->completion_code = PLDM_ERROR_INVALID_DATA;
 		goto exit;
 	}
 
