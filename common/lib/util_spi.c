@@ -445,12 +445,9 @@ uint8_t fw_update(uint32_t offset, uint16_t msg_len, uint8_t *msg_buf, uint8_t f
 
 		LOG_DBG("Update from offset 0x%x, length 0x%x", start_offset, buf_offset);
 
-		if ((flag & SECTOR_END_FLAG) && (flash_position == DEVSPI_FMC_CS0)) {
-			if (flag & NO_RESET_FLAG) {
-				return ret;
-			} else {
-				submit_bic_warm_reset();
-			}
+		if (ret == 0 && (flag & SECTOR_END_FLAG) && !(flag & NO_RESET_FLAG) &&
+		    flash_position == DEVSPI_FMC_CS0) {
+			submit_bic_warm_reset();
 		}
 
 		return ret;
