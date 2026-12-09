@@ -226,7 +226,7 @@ static int gpio_add_cb(uint8_t gpio_num)
 
 int gpio_interrupt_conf(uint8_t gpio_num, gpio_flags_t flags)
 {
-	if (!dev_gpio[gpio_num / GPIO_GROUP_SIZE])
+	if (gpio_num >= TOTAL_GPIO_NUM || !dev_gpio[gpio_num / GPIO_GROUP_SIZE])
 		return -1;
 
 	return gpio_pin_interrupt_configure(dev_gpio[gpio_num / GPIO_GROUP_SIZE],

@@ -317,8 +317,16 @@ void cmd_gpio_cfg_set_int_type(const struct shell *shell, size_t argc, char **ar
 		return;
 	}
 
-	int gpio_index = strtol(argv[1], NULL, 10);
-	int type_idx = strtol(argv[2], NULL, 10);
+	char *end;
+	long gpio_index = strtol(argv[1], &end, 10);
+	if (end == argv[1] || *end != '\0' || gpio_index < 0 || gpio_index >= TOTAL_GPIO_NUM) {
+		shell_error(shell, "Wrong GPIO index!");
+		return;
+	}
+
+	char *type_end;
+	long type_val = strtol(argv[2], &type_end, 10);
+	int type_idx = (type_end == argv[2] || *type_end != '\0') ? -1 : (int)type_val;
 
 	if (type_idx >= ARRAY_SIZE(int_type_table) || type_idx < 0) {
 		shell_error(shell, "Wrong index of type!");
@@ -329,9 +337,9 @@ void cmd_gpio_cfg_set_int_type(const struct shell *shell, size_t argc, char **ar
 	}
 
 	if (gpio_interrupt_conf(gpio_index, int_type_table[type_idx]))
-		shell_error(shell, "gpio[%d] --> type[%d] failed!", gpio_index, type_idx);
+		shell_error(shell, "gpio[%ld] --> type[%d] failed!", gpio_index, type_idx);
 	else
-		shell_print(shell, "gpio[%d] --> type[%d] success!", gpio_index, type_idx);
+		shell_print(shell, "gpio[%ld] --> type[%d] success!", gpio_index, type_idx);
 
 	return;
 }
