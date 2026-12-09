@@ -107,7 +107,7 @@ uint8_t read_flash_data_cmd(void *mctp_inst, uint8_t *req_buf, uint16_t req_len,
 
 	set_iana(resp->iana, sizeof(resp->iana));
 	resp->completion_code = PLDM_SUCCESS;
-	resp->data_len = req->data_len;
+	resp->data_len = 0;
 	static bool is_init = false;
 	static const struct device *flash_dev = NULL;
 	uint8_t ret = 0;
@@ -129,11 +129,18 @@ uint8_t read_flash_data_cmd(void *mctp_inst, uint8_t *req_buf, uint16_t req_len,
 		is_init = true;
 		break;
 	case READ_CXL_FLASH_DATA:
+		if (req->data_len > PLDM_MAX_DATA_SIZE - sizeof(pldm_hdr) - sizeof(*resp)) {
+			resp->completion_code = PLDM_ERROR_INVALID_LENGTH;
+			*resp_len = 1;
+			return PLDM_SUCCESS;
+		}
 		if (is_init == true && flash_dev != NULL) {
 			ret = pal_dump_cxl_flash_data(resp->data, req->data_offset, req->data_len,
 						      flash_dev, req->cxl_comp_id);
 			if (ret) {
 				resp->completion_code = PLDM_ERROR;
+			} else {
+				resp->data_len = req->data_len;
 			}
 		} else {
 			LOG_ERR("Flash device and MUX is not ready");
@@ -154,10 +161,6 @@ uint8_t read_flash_data_cmd(void *mctp_inst, uint8_t *req_buf, uint16_t req_len,
 		LOG_ERR("Unknown transfer_flag: 0x%x", req->transfer_flag);
 		resp->completion_code = PLDM_ERROR_INVALID_DATA;
 		break;
-	}
-
-	if (resp->completion_code != PLDM_SUCCESS) {
-		resp->data_len = 0;
 	}
 
 	*resp_len = sizeof(struct _cxl_read_flash_resp) + resp->data_len;
