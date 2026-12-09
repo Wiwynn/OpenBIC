@@ -54,6 +54,7 @@ K_THREAD_STACK_DEFINE(process_postcode_thread, PROCESS_POSTCODE_STACK_SIZE);
 static struct k_thread process_postcode_thread_handler;
 
 const struct device *pcc_dev;
+static struct k_spinlock pcc_read_lock;
 static uint32_t pcc_read_buffer[PCC_BUFFER_LEN];
 static uint16_t pcc_read_len = 0, pcc_read_index = 0;
 static bool proc_4byte_postcode_ok = false;
@@ -93,6 +94,7 @@ uint16_t copy_pcc_read_buffer(uint16_t start, uint16_t length, uint8_t *buffer, 
 		return 0;
 	}
 
+	k_spinlock_key_t key = k_spin_lock(&pcc_read_lock);
 	uint16_t current_index, i = 0;
 	uint16_t current_read_len = pcc_read_len;
 	uint16_t current_read_index = pcc_read_index;
@@ -114,6 +116,7 @@ uint16_t copy_pcc_read_buffer(uint16_t start, uint16_t length, uint8_t *buffer, 
 			current_index--;
 		}
 	}
+	k_spin_unlock(&pcc_read_lock, key);
 	return 4 * i;
 }
 
@@ -272,7 +275,7 @@ void check_ABL_error(uint32_t postcode)
 }
 
 #ifdef ENABLE_PLDM
-bool pldm_send_post_code_to_bmc(uint16_t send_index)
+static bool send_post_code_to_bmc(uint32_t postcode)
 {
 	pldm_msg msg = { 0 };
 	uint8_t bmc_bus = I2C_BUS_BMC, bmc_interface = BMC_INTERFACE_I2C;
@@ -304,10 +307,10 @@ bool pldm_send_post_code_to_bmc(uint16_t send_index)
 
 	ptr->cmd_code = POST_CODE;
 	ptr->data_length = POST_CODE_SIZE;
-	ptr->messages[0] = pcc_read_buffer[send_index] & 0xFF;
-	ptr->messages[1] = (pcc_read_buffer[send_index] >> 8) & 0xFF;
-	ptr->messages[2] = (pcc_read_buffer[send_index] >> 16) & 0xFF;
-	ptr->messages[3] = (pcc_read_buffer[send_index] >> 24) & 0xFF;
+	ptr->messages[0] = postcode & 0xFF;
+	ptr->messages[1] = (postcode >> 8) & 0xFF;
+	ptr->messages[2] = (postcode >> 16) & 0xFF;
+	ptr->messages[3] = (postcode >> 24) & 0xFF;
 
 	msg.buf = (uint8_t *)ptr;
 	msg.len = sizeof(struct pldm_oem_write_file_io_req) + POST_CODE_SIZE;
@@ -329,9 +332,8 @@ bool pldm_send_post_code_to_bmc(uint16_t send_index)
 	SAFE_FREE(ptr);
 	return true;
 }
-#endif
-
-bool ipmi_send_post_code_to_bmc(uint16_t send_index)
+#else
+static bool send_post_code_to_bmc(uint32_t postcode)
 {
 	ipmi_msg *msg = (ipmi_msg *)malloc(sizeof(ipmi_msg));
 	if (msg == NULL) {
@@ -349,10 +351,10 @@ bool ipmi_send_post_code_to_bmc(uint16_t send_index)
 	msg->data[1] = (IANA_ID >> 8) & 0xFF;
 	msg->data[2] = (IANA_ID >> 16) & 0xFF;
 	msg->data[3] = POST_CODE_SIZE;
-	msg->data[4] = pcc_read_buffer[send_index] & 0xFF;
-	msg->data[5] = (pcc_read_buffer[send_index] >> 8) & 0xFF;
-	msg->data[6] = (pcc_read_buffer[send_index] >> 16) & 0xFF;
-	msg->data[7] = (pcc_read_buffer[send_index] >> 24) & 0xFF;
+	msg->data[4] = postcode & 0xFF;
+	msg->data[5] = (postcode >> 8) & 0xFF;
+	msg->data[6] = (postcode >> 16) & 0xFF;
+	msg->data[7] = (postcode >> 24) & 0xFF;
 	ipmb_error status = ipmb_read(msg, IPMB_inf_index_map[msg->InF_target]);
 	if (status != IPMB_ERROR_SUCCESS) {
 		SAFE_FREE(msg);
@@ -362,33 +364,31 @@ bool ipmi_send_post_code_to_bmc(uint16_t send_index)
 	SAFE_FREE(msg)
 	return true;
 }
-
-bool send_post_code_to_bmc(uint16_t send_index)
-{
-#ifdef ENABLE_PLDM
-	return pldm_send_post_code_to_bmc(send_index);
-#else
-	return ipmi_send_post_code_to_bmc(send_index);
 #endif
-}
 
 static void process_postcode(void *arvg0, void *arvg1, void *arvg2)
 {
 	uint16_t send_index = 0;
 	while (1) {
 		k_sem_take(&get_postcode_sem, K_FOREVER);
+		k_spinlock_key_t key = k_spin_lock(&pcc_read_lock);
 		uint16_t current_read_index = pcc_read_index;
+		k_spin_unlock(&pcc_read_lock, key);
+
 		for (; send_index != current_read_index;
 		     send_index = (send_index + 1) % PCC_BUFFER_LEN) {
-			if (((pcc_read_buffer[send_index] >> 16) & BIT_MASK(16)) ==
-			    PSB_POSTCODE_PREFIX) {
-				check_PSB_error(pcc_read_buffer[send_index]);
-			} else if (((pcc_read_buffer[send_index] >> 16) & BIT_MASK(16)) ==
-				   ABL_POSTCODE_PREFIX) {
-				check_ABL_error(pcc_read_buffer[send_index]);
+			key = k_spin_lock(&pcc_read_lock);
+			uint32_t postcode = pcc_read_buffer[send_index];
+			k_spin_unlock(&pcc_read_lock, key);
+
+			uint16_t prefix = postcode >> 16;
+			if (prefix == PSB_POSTCODE_PREFIX) {
+				check_PSB_error(postcode);
+			} else if (prefix == ABL_POSTCODE_PREFIX) {
+				check_ABL_error(postcode);
 			}
 
-			send_post_code_to_bmc(send_index);
+			send_post_code_to_bmc(postcode);
 
 			k_yield();
 		}
@@ -415,8 +415,9 @@ void pcc_rx_callback(const uint8_t *rb, uint32_t rb_sz, uint32_t st_idx, uint32_
 		four_byte_data |= data << (8 * (addr & 0x0F));
 		if ((addr & 0x0F) == 0x03) {
 			pcc_platform_store_postcode(four_byte_data);
-			
+
 			if (pcc_platform_filter_postcode(four_byte_data)) {
+				k_spinlock_key_t key = k_spin_lock(&pcc_read_lock);
 				pcc_read_buffer[pcc_read_index] = four_byte_data;
 				four_byte_data = 0;
 				if (pcc_read_len < PCC_BUFFER_LEN) {
@@ -426,6 +427,7 @@ void pcc_rx_callback(const uint8_t *rb, uint32_t rb_sz, uint32_t st_idx, uint32_
 				if (pcc_read_index == PCC_BUFFER_LEN) {
 					pcc_read_index = 0;
 				}
+				k_spin_unlock(&pcc_read_lock, key);
 			} else {
 				four_byte_data = 0;
 			}
@@ -476,8 +478,9 @@ void pcc_init()
 
 void reset_pcc_buffer()
 {
+	k_spinlock_key_t key = k_spin_lock(&pcc_read_lock);
 	pcc_read_len = 0;
-	return;
+	k_spin_unlock(&pcc_read_lock, key);
 }
 
 bool get_4byte_postcode_ok()

@@ -47,10 +47,7 @@ static bool postcode_filter_enabled = true;
 static uint32_t filtered_postcodes[FILTERED_POSTCODE_BUFFER_SIZE];
 static uint8_t filtered_postcode_index = 0;
 static uint8_t filtered_postcode_count = 0;
-static struct k_mutex filtered_postcode_mutex;
-static struct k_work store_filtered_postcode_work;
-static uint32_t pending_filtered_postcode = 0;
-static atomic_t pending_flag = ATOMIC_INIT(0);
+static struct k_spinlock filtered_postcode_lock;
 
 // ABL Error codes for filtering (0xEA00xxxx)
 static const uint16_t abl_filter_error_codes[] = {
@@ -306,11 +303,9 @@ static bool validate_agesa_error_postcode(uint32_t postcode)
 				    ARRAY_SIZE(agesa_filter_error_codes));
 }
 
-static void store_filtered_postcode_handler(struct k_work *work)
+void pcc_platform_store_postcode(uint32_t postcode)
 {
-	uint32_t postcode = pending_filtered_postcode;
-	atomic_set(&pending_flag, 0);
-	k_mutex_lock(&filtered_postcode_mutex, K_FOREVER);
+	k_spinlock_key_t key = k_spin_lock(&filtered_postcode_lock);
 
 	filtered_postcodes[filtered_postcode_index] = postcode;
 	filtered_postcode_index = (filtered_postcode_index + 1) % FILTERED_POSTCODE_BUFFER_SIZE;
@@ -319,26 +314,11 @@ static void store_filtered_postcode_handler(struct k_work *work)
 		filtered_postcode_count++;
 	}
 
-	k_mutex_unlock(&filtered_postcode_mutex);
-}
-
-void pcc_platform_store_postcode(uint32_t postcode)
-{
-	// Check if there's already a pending postcode
-	if (atomic_set(&pending_flag, 1) != 0) {
-		return;
-	}
-
-	pending_filtered_postcode = postcode;
-
-	k_work_submit(&store_filtered_postcode_work);
+	k_spin_unlock(&filtered_postcode_lock, key);
 }
 
 void pcc_platform_filter_init(void)
 {
-	k_mutex_init(&filtered_postcode_mutex);
-	k_work_init(&store_filtered_postcode_work, store_filtered_postcode_handler);
-
 	memset(filtered_postcodes, 0, sizeof(filtered_postcodes));
 	filtered_postcode_index = 0;
 	filtered_postcode_count = 0;
@@ -433,7 +413,7 @@ uint8_t plat_pcc_copy_filtered_postcodes(uint32_t *buffer, uint8_t buffer_size)
 		buffer_size = FILTERED_POSTCODE_BUFFER_SIZE;
 	}
 
-	k_mutex_lock(&filtered_postcode_mutex, K_FOREVER);
+	k_spinlock_key_t key = k_spin_lock(&filtered_postcode_lock);
 
 	uint8_t copy_count =
 		(filtered_postcode_count < buffer_size) ? filtered_postcode_count : buffer_size;
@@ -445,7 +425,7 @@ uint8_t plat_pcc_copy_filtered_postcodes(uint32_t *buffer, uint8_t buffer_size)
 		buffer[i] = filtered_postcodes[src_idx];
 	}
 
-	k_mutex_unlock(&filtered_postcode_mutex);
+	k_spin_unlock(&filtered_postcode_lock, key);
 
 	return copy_count;
 }
