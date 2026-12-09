@@ -137,7 +137,7 @@ static int init_bios_information(smbios_bios_information *bios_info, const char 
 static int update_bios_information(const char *bios_version_start_ptr, uint8_t bios_version_len)
 {
 	int rc = -1;
-	smbios_bios_information *bios_info = malloc(sizeof(smbios_bios_information));
+	smbios_bios_information *bios_info = calloc(1, sizeof(smbios_bios_information));
 
 	char *bios_version_str = malloc(sizeof(char) * bios_version_len + 1);
 	if (!bios_version_str || !bios_info) {
@@ -161,7 +161,9 @@ static int update_bios_information(const char *bios_version_start_ptr, uint8_t b
 	}
 
 exit:
-	SAFE_FREE(bios_info->text_strings);
+	if (bios_info) {
+		SAFE_FREE(bios_info->text_strings);
+	}
 	SAFE_FREE(bios_info);
 	SAFE_FREE(bios_version_str);
 
