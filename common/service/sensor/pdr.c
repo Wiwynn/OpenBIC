@@ -36,20 +36,24 @@ PDR_entity_auxiliary_names *entity_auxiliary_names_table = NULL;
 int pdr_init(void)
 {
 	uint32_t pdr_count = 0, record_handle = 0x0, largest_record_size = 0;
+	uint32_t repository_size = 0;
+
+	if (pdr_info != NULL) {
+		return 0;
+	}
 
 	LOG_INF("pldm disable sensors count: 0x%x", plat_get_disabled_sensor_count());
 
 	pdr_count = plat_get_pdr_size(PLDM_NUMERIC_SENSOR_PDR);
 	if (pdr_count != 0) {
-		total_record_count += pdr_count;
 		numeric_sensor_table =
 			(PDR_numeric_sensor *)malloc(pdr_count * sizeof(PDR_numeric_sensor));
-		plat_load_numeric_sensor_pdr_table(numeric_sensor_table);
 		if (numeric_sensor_table == NULL) {
 			LOG_ERR("Failed to malloc numeric sensor PDR table");
-			return -1;
+			goto fail;
 		}
-		pdr_info->repository_size += pdr_count * sizeof(PDR_numeric_sensor);
+		plat_load_numeric_sensor_pdr_table(numeric_sensor_table);
+		repository_size += pdr_count * sizeof(PDR_numeric_sensor);
 
 		for (uint32_t i = 0; i < pdr_count; i++) {
 			numeric_sensor_table[i].pdr_common_header.record_handle = record_handle;
@@ -65,15 +69,14 @@ int pdr_init(void)
 
 	pdr_count = plat_get_pdr_size(PLDM_SENSOR_AUXILIARY_NAMES_PDR);
 	if (pdr_count != 0) {
-		total_record_count += pdr_count;
 		sensor_auxiliary_names_table = (PDR_sensor_auxiliary_names *)malloc(
 			pdr_count * sizeof(PDR_sensor_auxiliary_names));
-		plat_load_aux_sensor_names_pdr_table(sensor_auxiliary_names_table);
 		if (sensor_auxiliary_names_table == NULL) {
 			LOG_ERR("Failed to malloc sensor auxiliary names PDR table");
-			return -1;
+			goto fail;
 		}
-		pdr_info->repository_size += pdr_count * sizeof(PDR_sensor_auxiliary_names);
+		plat_load_aux_sensor_names_pdr_table(sensor_auxiliary_names_table);
+		repository_size += pdr_count * sizeof(PDR_sensor_auxiliary_names);
 
 		for (uint32_t i = 0; i < pdr_count; i++) {
 			sensor_auxiliary_names_table[i].pdr_common_header.record_handle =
@@ -99,15 +102,14 @@ int pdr_init(void)
 	pdr_count = plat_get_pdr_size(PLDM_ENTITY_AUXILIARY_NAMES_PDR);
 	if (pdr_count != 0) {
 		plat_init_entity_aux_names_pdr_table();
-		total_record_count += pdr_count;
 		entity_auxiliary_names_table = (PDR_entity_auxiliary_names *)malloc(
 			pdr_count * plat_get_pdr_entity_aux_names_size());
-		plat_load_entity_aux_names_pdr_table(entity_auxiliary_names_table);
 		if (entity_auxiliary_names_table == NULL) {
 			LOG_ERR("Failed to malloc entity auxiliary names PDR table");
-			return -1;
+			goto fail;
 		}
-		pdr_info->repository_size += pdr_count * plat_get_pdr_entity_aux_names_size();
+		plat_load_entity_aux_names_pdr_table(entity_auxiliary_names_table);
+		repository_size += pdr_count * plat_get_pdr_entity_aux_names_size();
 
 		for (uint32_t i = 0; i < pdr_count; i++) {
 			entity_auxiliary_names_table[i].pdr_common_header.record_handle =
@@ -124,21 +126,30 @@ int pdr_init(void)
 			record_handle++;
 		}
 
-		if (largest_record_size < sizeof(PDR_entity_auxiliary_names)) {
-			largest_record_size = sizeof(PDR_entity_auxiliary_names);
+		if (largest_record_size < plat_get_pdr_entity_aux_names_size()) {
+			largest_record_size = plat_get_pdr_entity_aux_names_size();
 		}
 	}
 
-	pdr_info = (PDR_INFO *)malloc(sizeof(PDR_INFO));
-	if (pdr_info == NULL) {
+	PDR_INFO *info = calloc(1, sizeof(PDR_INFO));
+	if (info == NULL) {
 		LOG_ERR("Failed to malloc PDR info");
-		return false;
+		goto fail;
 	}
-	pdr_info->repository_state = PDR_STATE_AVAILABLE;
-	pdr_info->record_count = total_record_count;
-	pdr_info->largest_record_size = largest_record_size;
+	info->repository_state = PDR_STATE_AVAILABLE;
+	info->record_count = record_handle;
+	info->repository_size = repository_size;
+	info->largest_record_size = largest_record_size;
+	total_record_count = record_handle;
+	pdr_info = info;
 
 	return 0;
+
+fail:
+	SAFE_FREE(entity_auxiliary_names_table);
+	SAFE_FREE(sensor_auxiliary_names_table);
+	SAFE_FREE(numeric_sensor_table);
+	return -1;
 }
 
 PDR_INFO *get_pdr_info()
@@ -193,7 +204,12 @@ int pldm_get_sensor_name_via_sensor_id(uint16_t sensor_id, char *sensor_name, si
 
 	const char16_t default_name[] = u"UNKNOWN SENSOR NAME";
 
-	for (size_t i = 0; i < plat_get_pdr_size(PLDM_NUMERIC_SENSOR_PDR); i++) {
+	if (pdr_info == NULL || entity_auxiliary_names_table == NULL) {
+		char16_to_char(default_name, sensor_name, max_length);
+		return -1;
+	}
+
+	for (size_t i = 0; i < plat_get_pdr_size(PLDM_SENSOR_AUXILIARY_NAMES_PDR); i++) {
 		if (sensor_auxiliary_names_table[i].sensor_id == sensor_id) {
 			PDR_sensor_auxiliary_names temp_cfg = sensor_auxiliary_names_table[i];
 			for (int j = 0; temp_cfg.sensorName[j] != 0x0000; j++) {
@@ -209,12 +225,13 @@ int pldm_get_sensor_name_via_sensor_id(uint16_t sensor_id, char *sensor_name, si
 			char symbol[] = "_";
 
 			char16_t *temp_entity_name = (char16_t *)malloc(
-				strlen16(entity_auxiliary_names_table[0].entityName) *
-				(sizeof(char16_t) + 1));
+				(strlen16(entity_auxiliary_names_table[0].entityName) + 1) *
+				sizeof(char16_t));
+			if (temp_entity_name == NULL) {
+				break;
+			}
 
 			strcpy16(temp_entity_name, entity_auxiliary_names_table[0].entityName);
-
-			ch16_strcat_char(temp_entity_name);
 
 			for (int k = 0; temp_entity_name[k] != 0x0000; k++) {
 				temp_entity_name[k] = sys_cpu_to_be16(temp_entity_name[k]);
@@ -239,6 +256,10 @@ int get_pdr_table_via_record_handle(uint8_t *record_data, uint32_t record_handle
 {
 	uint32_t numeric_sensor_pdr_count = 0, aux_sensor_name_pdr_count = 0,
 		 entity_aux_name_pdr_count = 0;
+
+	if (pdr_info == NULL) {
+		return -1;
+	}
 
 	numeric_sensor_pdr_count = plat_get_pdr_size(PLDM_NUMERIC_SENSOR_PDR);
 	aux_sensor_name_pdr_count = plat_get_pdr_size(PLDM_SENSOR_AUXILIARY_NAMES_PDR);

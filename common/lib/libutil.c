@@ -240,11 +240,3 @@ char16_t *strcpy16(char16_t *dest, const char16_t *src)
 		;
 	return dest;
 }
-
-// Custom function to concatenate a char16_t character to a string
-char16_t *ch16_strcat_char(char16_t *dest)
-{
-	size_t len = strlen16(dest);
-	dest[len] = u'\0';
-	return dest;
-}
