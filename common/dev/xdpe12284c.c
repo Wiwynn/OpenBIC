@@ -199,46 +199,55 @@ static bool find_addr_and_crc(uint8_t *buff, struct xdpe_config *dev_cfg, uint32
 	CHECK_NULL_ARG_WITH_RETURN(buff, false);
 	CHECK_NULL_ARG_WITH_RETURN(dev_cfg, false);
 
-	if (strncmp(buff, "XDPE12284C", 10))
+	if (img_size < 10 || memcmp(buff, "XDPE12284C", 10))
 		return false;
 
 	uint8_t collect_level = 0;
 
-	int idx = 0, val = 0;
-	while (buff[idx] != 0x0d) {
-		if (!strncmp(&buff[idx], " - 0x", 5)) {
+	uint32_t idx = 10;
+	while (idx < img_size && buff[idx] != 0x0d) {
+		if (img_size - idx >= 5 && !memcmp(&buff[idx], " - 0x", 5)) {
 			collect_level++;
 			idx += 5;
+		} else {
+			idx++;
+			continue;
 		}
 
 		// collect address
 		if (collect_level == 1) {
-			dev_cfg->addr = ascii_to_val(buff[idx]) * 16 + ascii_to_val(buff[idx + 1]);
+			if (img_size - idx < 2)
+				return false;
+
+			int hi = ascii_to_val(buff[idx]);
+			int lo = ascii_to_val(buff[idx + 1]);
+			if (hi < 0 || lo < 0)
+				return false;
+
+			dev_cfg->addr = hi * 16 + lo;
 			LOG_DBG("addr get = %x", dev_cfg->addr);
 			idx += 2;
 		} else if (collect_level == 2) {
 			dev_cfg->crc_exp = 0;
-			while (buff[idx] != 0x0d) {
-				val = ascii_to_val(buff[idx]);
+			uint32_t crc_start = idx;
+			while (idx < img_size && buff[idx] != 0x0d) {
+				int val = ascii_to_val(buff[idx]);
 				if (val == -1) {
 					LOG_ERR("Image got format error in line %d", __LINE__);
 					return false;
 				}
 				dev_cfg->crc_exp = (dev_cfg->crc_exp << 4) | val;
-				if (idx == img_size) {
-					LOG_ERR("Image got format error in line %d", __LINE__);
-					return false;
-				}
 				idx++;
 			}
+			if (idx == img_size || idx == crc_start)
+				return false;
+
 			LOG_DBG("crc get = %x", dev_cfg->crc_exp);
 			return true;
-		} else {
-			idx++;
 		}
 	}
 
-	return true;
+	return false;
 }
 
 static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct xdpe_config *dev_cfg)
@@ -349,7 +358,7 @@ static bool parsing_image(uint8_t *img_buff, uint32_t img_size, struct xdpe_conf
 		/* parsing address and crc */
 		if (i + 9 < img_size) {
 			if (!strncmp(&img_buff[i], "XDPE12284C", 10)) {
-				if (find_addr_and_crc(&img_buff[i], dev_cfg, img_size) == false) {
+				if (find_addr_and_crc(&img_buff[i], dev_cfg, img_size - i) == false) {
 					goto exit;
 				}
 			}
