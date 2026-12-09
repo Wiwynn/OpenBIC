@@ -879,7 +879,7 @@ uint8_t pcie_retimer_fw_update(I2C_MSG *msg, uint32_t offset, uint16_t msg_len, 
 		k_msleep(10);
 	}
 
-	if (msg_len > SECTOR_SZ_256) {
+	if (buf_offset + msg_len > SECTOR_SZ_256) {
 		LOG_ERR("eeprom offset %x, recv data 0x%x over sector size 0x%x", offset,
 			buf_offset + msg_len, SECTOR_SZ_256);
 		SAFE_FREE(txbuf);
@@ -902,6 +902,7 @@ uint8_t pcie_retimer_fw_update(I2C_MSG *msg, uint32_t offset, uint16_t msg_len, 
 		if (k_mutex_lock(&pt5161l_mutex, K_FOREVER)) {
 			LOG_ERR("pt5161l mutex lock failed");
 			SAFE_FREE(txbuf);
+			is_init = false;
 			k_msleep(10);
 			return FWUPDATE_UPDATE_FAIL;
 		}
@@ -911,11 +912,14 @@ uint8_t pcie_retimer_fw_update(I2C_MSG *msg, uint32_t offset, uint16_t msg_len, 
 		if (k_mutex_unlock(&pt5161l_mutex)) {
 			LOG_ERR("pt5161l mutex unlock failed");
 			SAFE_FREE(txbuf);
+			is_init = false;
 			return FWUPDATE_UPDATE_FAIL;
 		}
 
 		SAFE_FREE(txbuf);
 		k_msleep(10);
+
+		is_init = false;
 
 		if (ret) {
 			LOG_ERR("Failed to update PCIE retimer eeprom, status %d", ret);
@@ -923,8 +927,6 @@ uint8_t pcie_retimer_fw_update(I2C_MSG *msg, uint32_t offset, uint16_t msg_len, 
 		} else {
 			LOG_INF("PCIE retimer %x update success", start_offset);
 		}
-
-		is_init = false;
 
 		return ret;
 	}
