@@ -71,12 +71,30 @@ uint8_t mctp_ctrl_cmd_set_endpoint_id(void *mctp_inst, uint8_t *buf, uint16_t le
 	const struct _set_eid_req *req = (const struct _set_eid_req *)buf;
 	struct _set_eid_resp *p = (struct _set_eid_resp *)resp;
 
+	if (len != sizeof(*req)) {
+		p->completion_code = MCTP_CTRL_CC_ERROR_INVALID_LENGTH;
+		*resp_len = 1;
+		return MCTP_SUCCESS;
+	}
+
+	/* DSP0236 Table 14: operation is in bits 1:0, bits 7:2 are reserved. */
+	uint8_t op = req->op & 0x03;
+	uint8_t eid = req->eid;
+
+	/* Reset EID and Set Discovered Flag are unsupported. */
+	if ((op != SET_EID_REQ_OP_SET_EID && op != SET_EID_REQ_OP_FORCE_EID) ||
+	    eid < 0x08 || eid == UINT8_MAX) {
+		p->completion_code = MCTP_CTRL_CC_ERROR_INVALID_DATA;
+		*resp_len = 1;
+		return MCTP_SUCCESS;
+	}
+
 	uint8_t plat_mctp_port_count = plat_get_mctp_port_count();
 	if (plat_mctp_port_count != 0) {
 		for (uint8_t i = 0; i < plat_mctp_port_count; i++) {
 			mctp_port *port = plat_get_mctp_port(i);
 			if (port != NULL) {
-				port->mctp_inst->endpoint = req->eid;
+				port->mctp_inst->endpoint = eid;
 			} else {
 				LOG_ERR("plat_get_mctp_port not implemented");
 				p->completion_code = MCTP_CTRL_CC_ERROR;
@@ -90,10 +108,10 @@ uint8_t mctp_ctrl_cmd_set_endpoint_id(void *mctp_inst, uint8_t *buf, uint16_t le
 		p->completion_code = MCTP_CTRL_CC_ERROR;
 	}
 
-	plat_update_mctp_routing_table(req->eid);
+	plat_update_mctp_routing_table(eid);
 
 	p->status = 0; // Assignment accepted. Device does not use an EID pool.
-	p->eid = req->eid;
+	p->eid = eid;
 	p->eid_pool_size = 0;
 
 	*resp_len = (p->completion_code == MCTP_CTRL_CC_SUCCESS) ? sizeof(*p) : 1;
