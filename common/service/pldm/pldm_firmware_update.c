@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/atomic.h>
 #include <logging/log.h>
 #include "util_spi.h"
 #include "util_sys.h"
@@ -67,6 +68,8 @@ pldm_fw_update_info_t *comp_config = NULL;
 uint8_t comp_config_count = 0;
 
 k_tid_t fw_update_tid;
+static atomic_t fw_update_worker_active;
+static bool fw_update_thread_created = false;
 struct k_thread pldm_fw_update_thread;
 K_KERNEL_STACK_MEMBER(pldm_fw_update_stack, PLDM_FW_UPDATE_STACK_SIZE);
 
@@ -76,14 +79,14 @@ struct pldm_fw_update_cfg fw_update_cfg = { .image_size = 0,
 K_TIMER_DEFINE(update_mode_timer, NULL, NULL);
 
 static enum pldm_firmware_update_aux_state cur_aux_state = STATE_AUX_NOT_IN_UPDATE;
-static enum pldm_firmware_update_state current_state = STATE_IDLE;
-static enum pldm_firmware_update_state previous_state = STATE_IDLE;
+static atomic_t current_state = STATE_IDLE;
+static atomic_t previous_state = STATE_IDLE;
 static uint16_t cur_update_comp_cnt = 0;
 static uint16_t rcv_comp_cnt = 0;
 static uint16_t cur_update_comp_id = -1;
 static char cur_update_comp_str[100] = "unknown";
 
-static volatile bool keep_update_flag = false;
+static atomic_t keep_update_flag;
 
 __weak void load_pldmupdate_comp_config(void)
 {
@@ -691,8 +694,8 @@ static void state_update(uint8_t state)
 	if (state == 0xff)
 		return;
 
-	previous_state = current_state;
-	current_state = state;
+	atomic_set(&previous_state, atomic_get(&current_state));
+	atomic_set(&current_state, state);
 	if (state == STATE_IDLE) {
 		k_timer_stop(&update_mode_timer);
 	} else {
@@ -709,7 +712,17 @@ void pldm_status_reset()
 	cur_update_comp_cnt = 0;
 	rcv_comp_cnt = 0;
 	memcpy(cur_update_comp_str, "unknown", 8);
-	keep_update_flag = false;
+	atomic_set(&keep_update_flag, false);
+}
+
+static bool is_update_cancelled(void)
+{
+	if (atomic_get(&keep_update_flag)) {
+		return false;
+	}
+
+	cur_aux_state = STATE_AUX_NOT_IN_UPDATE;
+	return true;
 }
 
 static void exit_update_mode()
@@ -750,7 +763,7 @@ static uint8_t report_tranfer(void *mctp_p, void *ext_params, uint8_t result_cod
 	uint16_t read_len = 0;
 	uint8_t rbuf[10] = { 0 };
 
-	switch (current_state) {
+	switch (atomic_get(&current_state)) {
 	case STATE_DOWNLOAD: {
 		struct pldm_transfer_complete_req tran_comp_req = { 0 };
 		tran_comp_req.transferResult = result_code;
@@ -838,6 +851,8 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		LOG_ERR("Pass argument is NULL");
 		pldm_status_reset();
 		SAFE_FREE(ext_params);
+		fw_update_tid = NULL;
+		atomic_set(&fw_update_worker_active, false);
 		return;
 	}
 
@@ -849,6 +864,8 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		LOG_ERR("Can't find component id(%d) info", cur_update_comp_id);
 		pldm_status_reset();
 		SAFE_FREE(ext_params);
+		fw_update_tid = NULL;
+		atomic_set(&fw_update_worker_active, false);
 		return;
 	} else {
 		if (!fw_info->update_func) {
@@ -856,6 +873,8 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 				cur_update_comp_id);
 			pldm_status_reset();
 			SAFE_FREE(ext_params);
+			fw_update_tid = NULL;
+			atomic_set(&fw_update_worker_active, false);
 			return;
 		}
 	}
@@ -864,6 +883,13 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 	update_param.comp_id = cur_update_comp_id;
 	update_param.comp_version_str = cur_update_comp_str;
 	update_param.inf = fw_info->inf;
+	if (is_update_cancelled()) {
+		fw_update_cfg.image_size = 0;
+		fw_update_tid = NULL;
+		SAFE_FREE(ext_params);
+		atomic_set(&fw_update_worker_active, false);
+		return;
+	}
 
 	bool pre_update_done = false;
 
@@ -871,7 +897,10 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 	if (fw_info->pre_update_func) {
 		if (fw_info->pre_update_func(&update_param)) {
 			LOG_ERR("pre-update failed!");
-			cur_aux_state = STATE_AUX_FAILED;
+			if (!is_update_cancelled()) {
+				report_tranfer(mctp_p, ext_params, PLDM_FW_UPDATE_GENERIC_ERROR);
+				cur_aux_state = STATE_AUX_FAILED;
+			}
 			goto exit;
 		}
 	}
@@ -887,9 +916,8 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 	uint8_t retry_count = 0;
 
 	do {
-		if (keep_update_flag == false) {
+		if (is_update_cancelled()) {
 			LOG_WRN("Update has been canceled by UA(Update Agent)");
-			cur_aux_state = STATE_AUX_FAILED;
 			goto exit;
 		}
 
@@ -925,9 +953,7 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 					    sizeof(struct pldm_request_firmware_data_req), resp_buf,
 					    ARRAY_SIZE(resp_buf), ext_params);
 
-		if (keep_update_flag == false) {
-			LOG_ERR("Update was canceled while waiting for firmware data");
-			cur_aux_state = STATE_AUX_FAILED;
+		if (is_update_cancelled()) {
 			goto exit;
 		}
 
@@ -982,15 +1008,15 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		previous_percent = percent;
 
 		if (fw_info->update_func(&update_param)) {
+			if (is_update_cancelled()) {
+				goto exit;
+			}
 			LOG_ERR("Component %d update failed!", cur_update_comp_id);
 			report_tranfer(mctp_p, ext_params, PLDM_FW_UPDATE_GENERIC_ERROR);
 			cur_aux_state = STATE_AUX_FAILED;
 			goto exit;
 		}
-
-		if (keep_update_flag == false) {
-			LOG_ERR("Update was canceled after firmware block write");
-			cur_aux_state = STATE_AUX_FAILED;
+		if (is_update_cancelled()) {
 			goto exit;
 		}
 
@@ -1013,7 +1039,13 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		cur_aux_state = STATE_AUX_FAILED;
 		goto exit;
 	}
+	if (is_update_cancelled()) {
+		goto exit;
+	}
 	state_update(STATE_VERIFY);
+	if (is_update_cancelled()) {
+		goto exit;
+	}
 
 	LOG_INF("Verify complete");
 	if (report_tranfer(mctp_p, ext_params, PLDM_FW_UPDATE_VERIFY_SUCCESS)) {
@@ -1021,7 +1053,13 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		cur_aux_state = STATE_AUX_FAILED;
 		goto exit;
 	}
+	if (is_update_cancelled()) {
+		goto exit;
+	}
 	state_update(STATE_APPLY);
+	if (is_update_cancelled()) {
+		goto exit;
+	}
 
 	LOG_INF("Apply complete");
 
@@ -1045,6 +1083,10 @@ void req_fw_update_handler(void *mctp_p, void *ext_params, void *arg)
 		cur_aux_state = STATE_AUX_FAILED;
 		goto exit;
 	}
+	if (apply_result != PLDM_FW_UPDATE_APPLY_SUCCESS) {
+		cur_aux_state = STATE_AUX_FAILED;
+		goto exit;
+	}
 	state_update(STATE_RDY_XFER);
 
 	cur_aux_state = STATE_AUX_SUCCESS;
@@ -1060,10 +1102,9 @@ exit:
 #endif
 
 	fw_update_cfg.image_size = 0;
-	if (fw_update_tid) {
-		fw_update_tid = NULL;
-	}
+	fw_update_tid = NULL;
 	SAFE_FREE(ext_params);
+	atomic_set(&fw_update_worker_active, false);
 	return;
 }
 
@@ -1086,8 +1127,9 @@ static uint8_t request_update(void *mctp_inst, uint8_t *buf, uint16_t len, uint8
 		goto exit;
 	}
 
-	if (current_state != STATE_IDLE) {
-		LOG_ERR("Firmware update failed because current state %d is not %d", current_state,
+	if (atomic_get(&current_state) != STATE_IDLE) {
+		LOG_ERR("Firmware update failed because current state %d is not %d",
+			atomic_get(&current_state),
 			STATE_IDLE);
 		resp_p->completion_code = PLDM_FW_UPDATE_CC_ALREADY_IN_UPDATE_MODE;
 		goto exit;
@@ -1128,7 +1170,7 @@ static uint8_t request_update(void *mctp_inst, uint8_t *buf, uint16_t len, uint8
 
 	k_timer_init(&update_mode_timer, exit_update_mode, NULL);
 	state_update(STATE_LEARN_COMP);
-	keep_update_flag = true;
+	atomic_set(&keep_update_flag, true);
 
 exit:
 	return PLDM_SUCCESS;
@@ -1173,8 +1215,9 @@ static uint8_t pass_component_table(void *mctp_inst, uint8_t *buf, uint16_t len,
 	}
 #endif
 
-	if (current_state != STATE_LEARN_COMP) {
-		LOG_ERR("Firmware update failed because current state %d is not %d", current_state,
+	if (atomic_get(&current_state) != STATE_LEARN_COMP) {
+		LOG_ERR("Firmware update failed because current state %d is not %d",
+			atomic_get(&current_state),
 			STATE_LEARN_COMP);
 		resp_p->completion_code = PLDM_FW_UPDATE_CC_INVALID_STATE_FOR_COMMAND;
 		goto exit;
@@ -1255,8 +1298,9 @@ static uint8_t update_component(void *mctp_inst, uint8_t *buf, uint16_t len, uin
 		goto exit;
 	}
 
-	if (current_state != STATE_RDY_XFER) {
-		LOG_ERR("Firmware update failed because current state %d is not %d", current_state,
+	if (atomic_get(&current_state) != STATE_RDY_XFER) {
+		LOG_ERR("Firmware update failed because current state %d is not %d",
+			atomic_get(&current_state),
 			STATE_RDY_XFER);
 		resp_p->completion_code = PLDM_FW_UPDATE_CC_NOT_IN_UPDATE_MODE;
 		goto exit;
@@ -1327,11 +1371,22 @@ static uint8_t update_component(void *mctp_inst, uint8_t *buf, uint16_t len, uin
 
 	memcpy(extra_data, ext_params, sizeof(mctp_ext_params));
 
+	if (fw_update_thread_created) {
+		if (atomic_get(&fw_update_worker_active)) {
+			resp_p->completion_code = PLDM_FW_UPDATE_CC_BUSY_IN_BACKGROUND;
+			goto exit;
+		}
+		k_thread_join(&pldm_fw_update_thread, K_FOREVER);
+		fw_update_thread_created = false;
+	}
+
 	fw_update_tid =
 		k_thread_create(&pldm_fw_update_thread, pldm_fw_update_stack,
 				K_THREAD_STACK_SIZEOF(pldm_fw_update_stack), req_fw_update_handler,
 				(void *)mctp_inst, extra_data, NULL, CONFIG_MAIN_THREAD_PRIORITY, 0,
 				K_SECONDS(UPDATE_THREAD_DELAY_SECOND));
+	fw_update_thread_created = (fw_update_tid != NULL);
+	atomic_set(&fw_update_worker_active, fw_update_thread_created);
 	k_thread_name_set(&pldm_fw_update_thread, "pldm_fw_update_thread");
 
 	state_update(STATE_DOWNLOAD);
@@ -1360,8 +1415,9 @@ static uint8_t activate_firmware(void *mctp_inst, uint8_t *buf, uint16_t len, ui
 		goto exit;
 	}
 
-	if (current_state != STATE_RDY_XFER) {
-		LOG_ERR("Firmware update failed because current state %d is not %d", current_state,
+	if (atomic_get(&current_state) != STATE_RDY_XFER) {
+		LOG_ERR("Firmware update failed because current state %d is not %d",
+			atomic_get(&current_state),
 			STATE_RDY_XFER);
 		resp_p->completion_code = PLDM_FW_UPDATE_CC_INVALID_STATE_FOR_COMMAND;
 		goto exit;
@@ -1413,8 +1469,8 @@ static uint8_t get_status(void *mctp_inst, uint8_t *buf, uint16_t len, uint8_t i
 
 	LOG_INF("Get status");
 	resp_p->completion_code = PLDM_SUCCESS;
-	resp_p->cur_state = current_state;
-	resp_p->pre_state = previous_state;
+	resp_p->cur_state = (uint8_t)atomic_get(&current_state);
+	resp_p->pre_state = (uint8_t)atomic_get(&previous_state);
 	resp_p->aux_state = cur_aux_state;
 	if (cur_aux_state == STATE_AUX_FAILED)
 		resp_p->aux_state_status = 0x0A; //generic error
@@ -1448,10 +1504,20 @@ static uint8_t cancel_update(void *mctp_inst, uint8_t *buf, uint16_t len, uint8_
 		goto exit;
 	}
 
-	if (current_state == STATE_IDLE) {
+	if (atomic_get(&current_state) == STATE_IDLE) {
 		LOG_WRN("Failed to cancel update cause current state not in update mode");
 		resp_p->completion_code = PLDM_FW_UPDATE_CC_NOT_IN_UPDATE_MODE;
 		goto exit;
+	}
+
+	atomic_set(&keep_update_flag, false);
+	if (atomic_get(&fw_update_worker_active)) {
+		resp_p->completion_code = PLDM_FW_UPDATE_CC_BUSY_IN_BACKGROUND;
+		goto exit;
+	}
+	if (fw_update_thread_created) {
+		k_thread_join(&pldm_fw_update_thread, K_FOREVER);
+		fw_update_thread_created = false;
 	}
 
 	pldm_status_reset();
@@ -1461,6 +1527,61 @@ static uint8_t cancel_update(void *mctp_inst, uint8_t *buf, uint16_t len, uint8_
 	resp_p->non_func_comp_ind = 0;
 	resp_p->non_func_comp_bitmap = 0;
 	*resp_len = sizeof(struct pldm_cancel_update_resp);
+
+exit:
+	return PLDM_SUCCESS;
+}
+
+static uint8_t cancel_update_component(void *mctp_inst, uint8_t *buf, uint16_t len,
+				       uint8_t instance_id, uint8_t *resp, uint16_t *resp_len,
+				       void *ext_params)
+{
+	CHECK_NULL_ARG_WITH_RETURN(mctp_inst, PLDM_ERROR);
+	CHECK_NULL_ARG_WITH_RETURN(buf, PLDM_ERROR);
+	CHECK_NULL_ARG_WITH_RETURN(resp, PLDM_ERROR);
+	CHECK_NULL_ARG_WITH_RETURN(resp_len, PLDM_ERROR);
+	CHECK_NULL_ARG_WITH_RETURN(ext_params, PLDM_ERROR);
+
+	ARG_UNUSED(instance_id);
+	uint8_t *completion_code_p = resp;
+	*resp_len = 1;
+
+	if (len != 0) {
+		*completion_code_p = PLDM_ERROR_INVALID_LENGTH;
+		goto exit;
+	}
+
+	enum pldm_firmware_update_state state = atomic_get(&current_state);
+	if (state == STATE_IDLE) {
+		*completion_code_p = PLDM_FW_UPDATE_CC_NOT_IN_UPDATE_MODE;
+		goto exit;
+	}
+
+	if (state != STATE_DOWNLOAD && state != STATE_VERIFY && state != STATE_APPLY) {
+		*completion_code_p = PLDM_FW_UPDATE_CC_INVALID_STATE_FOR_COMMAND;
+		goto exit;
+	}
+
+	if (atomic_get(&fw_update_worker_active)) {
+		if (state != STATE_APPLY) {
+			atomic_set(&keep_update_flag, false);
+		}
+		*completion_code_p = PLDM_FW_UPDATE_CC_BUSY_IN_BACKGROUND;
+		goto exit;
+	}
+
+	if (fw_update_thread_created) {
+		k_thread_join(&pldm_fw_update_thread, K_FOREVER);
+		fw_update_thread_created = false;
+	}
+
+	fw_update_cfg.image_size = 0;
+	cur_update_comp_id = -1;
+	memcpy(cur_update_comp_str, "unknown", sizeof("unknown"));
+	cur_aux_state = STATE_AUX_NOT_IN_UPDATE;
+	atomic_set(&keep_update_flag, true);
+	state_update(STATE_RDY_XFER);
+	*completion_code_p = PLDM_SUCCESS;
 
 exit:
 	return PLDM_SUCCESS;
@@ -1792,6 +1913,7 @@ static pldm_cmd_handler pldm_fw_update_cmd_tbl[] = {
 	{ PLDM_FW_UPDATE_CMD_CODE_UPDATE_COMPONENT, update_component },
 	{ PLDM_FW_UPDATE_CMD_CODE_ACTIVE_FIRMWARE, activate_firmware },
 	{ PLDM_FW_UPDATE_CMD_CODE_GET_STATUS, get_status },
+	{ PLDM_FW_UPDATE_CMD_CODE_CANCEL_UPDATE_COMPONENT, cancel_update_component },
 	{ PLDM_FW_UPDATE_CMD_CODE_CANCEL_UPDATE, cancel_update },
 };
 
@@ -1900,7 +2022,7 @@ uint8_t fill_descriptor_into_buf(struct pldm_descriptor_string *descriptor, uint
 
 bool is_update_state_download_phase()
 {
-	if (current_state == STATE_DOWNLOAD) {
+	if (atomic_get(&current_state) == STATE_DOWNLOAD) {
 		return true;
 	}
 	return false;
@@ -1908,7 +2030,7 @@ bool is_update_state_download_phase()
 
 bool is_update_state_idle()
 {
-	if (current_state == STATE_IDLE) {
+	if (atomic_get(&current_state) == STATE_IDLE) {
 		return true;
 	}
 	return false;
@@ -1916,7 +2038,8 @@ bool is_update_state_idle()
 
 bool is_update_state_idle_or_learn_comp()
 {
-	if ((current_state == STATE_IDLE) || (current_state == STATE_LEARN_COMP)) {
+	if ((atomic_get(&current_state) == STATE_IDLE) ||
+	    (atomic_get(&current_state) == STATE_LEARN_COMP)) {
 		return true;
 	}
 	return false;
