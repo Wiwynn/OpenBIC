@@ -167,6 +167,16 @@ bool pre_vr_read(sensor_cfg *cfg, void *args)
 	CHECK_NULL_ARG_WITH_RETURN(cfg, false);
 	CHECK_NULL_ARG_WITH_RETURN(args, false);
 
+	/*
+	 * Skip PMBus PAGE writes during pldm_sensor_polling_pre_check() before
+	 * driver init binds cfg->read (xdpe12284c_init / mp2971_init do not
+	 * perform I2C transfers), so a transient PAGE error on the first poll
+	 * does not lock the sensor in PLDM_SENSOR_DISABLED.
+	 */
+	if (cfg->read == NULL) {
+		return true;
+	}
+
 	const vr_pre_read_arg *pre_read_args = (vr_pre_read_arg *)args;
 	uint8_t retry = 5;
 	I2C_MSG msg;
@@ -178,7 +188,7 @@ bool pre_vr_read(sensor_cfg *cfg, void *args)
 	msg.data[1] = pre_read_args->vr_page;
 	if (i2c_master_write(&msg, retry)) {
 		LOG_ERR("Failed to set page");
-		return true;
+		return false;
 	}
 	return true;
 }
