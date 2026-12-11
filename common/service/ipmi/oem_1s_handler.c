@@ -57,6 +57,7 @@
 #include "hal_wdt.h"
 #include "pldm.h"
 #include <zephyr.h>
+#include <sys/atomic.h>
 
 #define BIOS_UPDATE_MAX_OFFSET 0x4000000
 #ifndef BIC_UPDATE_MAX_OFFSET
@@ -2852,10 +2853,20 @@ __weak void OEM_1S_RECORD_DAM_PIN_STATUS(uint8_t gpio_num, uint8_t status)
 	return;
 }
 
+enum bios_erase_state {
+	BIOS_ERASE_IDLE,
+	BIOS_ERASE_ACTIVE,
+	BIOS_ERASE_SUCCEEDED,
+	BIOS_ERASE_FAILED,
+};
+
+static atomic_t bios_erase_state = ATOMIC_INIT(BIOS_ERASE_IDLE);
+
 void erase_bios_work_handler(struct k_work *work)
 {
 	LOG_INF("Start erasing BIOS flash ...");
-	cmd_erase_bios(0);
+	int ret = cmd_erase_bios(0);
+	atomic_set(&bios_erase_state, ret == 0 ? BIOS_ERASE_SUCCEEDED : BIOS_ERASE_FAILED);
 }
 
 K_WORK_DEFINE(erase_bios_work, erase_bios_work_handler);
@@ -2863,16 +2874,43 @@ K_WORK_DEFINE(erase_bios_work, erase_bios_work_handler);
 __weak void OEM_1S_ERASE_BIOS_FLASH(ipmi_msg *msg)
 {
 	CHECK_NULL_ARG(msg);
-	msg->data_len = 6;
-	k_work_submit(&erase_bios_work);
 	msg->data_len = 0;
+	atomic_val_t state = atomic_get(&bios_erase_state);
+	if (state == BIOS_ERASE_ACTIVE ||
+	    !atomic_cas(&bios_erase_state, state, BIOS_ERASE_ACTIVE)) {
+		msg->completion_code = CC_NODE_BUSY;
+		return;
+	}
+
+	// Clear the previous percentage before the new work can run.
+	bios_erase_progress = 0;
+	if (k_work_submit(&erase_bios_work) < 0) {
+		atomic_set(&bios_erase_state, BIOS_ERASE_FAILED);
+		msg->completion_code = CC_UNSPECIFIED_ERROR;
+		return;
+	}
+
 	msg->completion_code = CC_SUCCESS;
-	return;
 }
 
 __weak void OEM_1S_GET_BIOS_ERASE_PROGRESS(ipmi_msg *msg)
 {
-	msg->data[0] = bios_erase_progress;
+	atomic_val_t state = atomic_get(&bios_erase_state);
+	if (state == BIOS_ERASE_FAILED) {
+		msg->data_len = 0;
+		msg->completion_code = CC_UNSPECIFIED_ERROR;
+		return;
+	}
+
+	uint8_t progress = bios_erase_progress;
+	if (state == BIOS_ERASE_SUCCEEDED) {
+		progress = 100;
+	} else if (progress >= 100) {
+		// Flash erase can finish before cmd_erase_bios() returns the SPI mux.
+		progress = 99;
+	}
+
+	msg->data[0] = progress;
 	msg->data_len = 1;
 	msg->completion_code = CC_SUCCESS;
 }
