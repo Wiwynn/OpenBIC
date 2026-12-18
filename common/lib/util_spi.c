@@ -115,6 +115,9 @@ end:
 int ckeck_flash_device_isinit(const struct device *flash_device, uint8_t flash_position)
 {
 	CHECK_NULL_ARG_WITH_RETURN(flash_device, -1);
+	if (flash_position >= ARRAY_SIZE(flash_device_list)) {
+		return -EINVAL;
+	}
 
 	if (!flash_device_list[flash_position].isinit) {
 		int rc = 0;
@@ -130,6 +133,9 @@ int ckeck_flash_device_isinit(const struct device *flash_device, uint8_t flash_p
 
 char *get_flash_device_string_by_index(uint8_t flash_index)
 {
+	if (flash_index >= ARRAY_SIZE(flash_device_list)) {
+		return NULL;
+	}
 	return flash_device_list[flash_index].name;
 }
 
@@ -143,11 +149,15 @@ int do_update(const struct device *flash_device, off_t offset, uint8_t *buf, siz
 	uint8_t *update_ptr = buf, *op_buf = NULL, *read_back_buf = NULL;
 	bool update_it = false;
 
-	if (flash_sz < flash_offset + len) {
+	if (offset < 0 || (uintmax_t)offset > flash_sz || len > flash_sz - flash_offset) {
 		LOG_ERR("Update boundary exceeds flash size. (%u, %u, %u)", flash_sz, flash_offset,
 			(unsigned int)len);
 		ret = -EINVAL;
 		goto end;
+	}
+
+	if (len == 0) {
+		return 0;
 	}
 
 	op_buf = (uint8_t *)malloc(sector_sz);
@@ -177,7 +187,7 @@ int do_update(const struct device *flash_device, off_t offset, uint8_t *buf, siz
 		memcpy((uint8_t *)op_buf + (flash_offset % sector_sz), update_ptr, remain);
 		ret = do_erase_write_verify(flash_device, op_addr, op_buf, read_back_buf,
 					    sector_sz);
-		if (ret != 0)
+		if (ret != 0 || remain == len)
 			goto end;
 
 		op_addr += sector_sz;
@@ -253,7 +263,7 @@ uint8_t get_fw_sha256(uint8_t *msg_buf, uint32_t offset, uint32_t length, uint8_
 		return CC_OUT_OF_SPACE;
 	}
 
-	flash_dev = device_get_binding(flash_device_list[flash_position].name);
+	flash_dev = device_get_binding(get_flash_device_string_by_index(flash_position));
 	if (flash_dev == NULL) {
 		LOG_ERR("Failed to get device.");
 		ret = CC_UNSPECIFIED_ERROR;
@@ -330,6 +340,11 @@ uint8_t fw_update(uint32_t offset, uint16_t msg_len, uint8_t *msg_buf, uint8_t f
 	uint32_t ret = 0;
 	const struct device *flash_dev;
 
+	const char *flash_name = get_flash_device_string_by_index(flash_position);
+	if (flash_name == NULL) {
+		return CC_INVALID_PARAM;
+	}
+
 	if ((offset == 0) || (flag & FORCE_INIT_FLAG)) {
 		// Set default fw update retry count at first package
 		fw_update_retry = default_retry_count;
@@ -399,9 +414,11 @@ uint8_t fw_update(uint32_t offset, uint16_t msg_len, uint8_t *msg_buf, uint8_t f
 
 	// Update fmc while collect 64k bytes data or BMC signal last image package with target | 0x80
 	if ((buf_offset == SECTOR_SZ_64K) || (flag & SECTOR_END_FLAG)) {
-		flash_dev = device_get_binding(flash_device_list[flash_position].name);
+		flash_dev = device_get_binding(flash_name);
 		if (flash_dev == NULL) {
 			LOG_ERR("Failed to get device.");
+			SAFE_FREE(txbuf);
+			is_init = 0;
 			ret = CC_UNSPECIFIED_ERROR;
 			return ret;
 		}
@@ -434,12 +451,9 @@ uint8_t fw_update(uint32_t offset, uint16_t msg_len, uint8_t *msg_buf, uint8_t f
 
 		LOG_DBG("Update from offset 0x%x, length 0x%x", start_offset, buf_offset);
 
-		if ((flag & SECTOR_END_FLAG) && (flash_position == DEVSPI_FMC_CS0)) {
-			if (flag & NO_RESET_FLAG) {
-				return ret;
-			} else {
-				submit_bic_warm_reset();
-			}
+		if (ret == 0 && (flag & SECTOR_END_FLAG) && !(flag & NO_RESET_FLAG) &&
+		    flash_position == DEVSPI_FMC_CS0) {
+			submit_bic_warm_reset();
 		}
 
 		return ret;
@@ -454,7 +468,7 @@ int read_fw_image(uint32_t offset, uint8_t msg_len, uint8_t *msg_buf, uint8_t fl
 
 	int rc = 0;
 	const struct device *flash_dev;
-	flash_dev = device_get_binding(flash_device_list[flash_position].name);
+	flash_dev = device_get_binding(get_flash_device_string_by_index(flash_position));
 	if (flash_dev == NULL) {
 		LOG_ERR("Failed to get device.");
 		return -EINVAL;
